@@ -30,7 +30,8 @@ export default async function globalSetup(config: FullConfig) {
   const base = process.env.PLAYWRIGHT_BASE_URL;
   if (!user || !password || !base) { write({ ok: false, reason: 'no_login' }); return; }
   const use = (config.projects[0]?.use || {}) as { channel?: string };
-  const browser = await chromium.launch({ channel: use.channel, headless: true });
+  const proxy = process.env.TEST_PROXY ? { server: process.env.TEST_PROXY } : undefined;
+  const browser = await chromium.launch({ channel: use.channel, headless: true, proxy });
   try {
     let origin: string | undefined;
     try { origin = new URL(base).origin; } catch { origin = undefined; }
