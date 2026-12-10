@@ -1,0 +1,206 @@
+"""Blank known secrets out of Playwright trace files after a run.
+
+A trace records every action with its arguments, so `fill(password)` puts
+the password in plain text in trace.zip -- and the network log keeps the
+login request's body too. Seen live: the project's login password and a
+HITL admin code in the traces anyone can download from the run page. The
+test code never holds them (it reads process.env); this closes the other
+copies. Every trace.zip under the run folder is rewritten -- each round's
+test-results and the HTML report's own copies, plus the zip the HTML report
+embeds in its index.html (its steps show fill values) -- with each secret,
+in the forms it takes there (as typed, JSON-escaped, URL-encoded), replaced
+by ***. Best-effort: a file that can't be rewritten is left as it was,
+logged.
+
+The same file also runs ON ITS OWN inside a GitHub CI job, before the run's files are uploaded
+(``python3 scrub_recordings.py playwright-report test-results``, secrets from the job's
+environment): the copy GitHub keeps used to hold the real password, only our downloaded copy was
+masked (security audit 2026-12-10). So it imports nothing but Python's own modules.
+"""
+import base64
+import io
+import json
+import logging
+import os
+import re
+import zipfile
+from pathlib import Path
+from urllib.parse import quote, quote_plus
+
+# Windows' long-path prefix (the same as playwright_runner's; repeated here so this file runs alone).
+_WINDOWS_LONG_PATH = "\\\\?\\"
+
+logger = logging.getLogger(__name__)
+
+MASK = b"***"
+_JS_URI_SAFE = "!'()*~"
+# Shorter values would match ordinary text all over a trace.
+_MIN_SECRET_CHARS = 4
+# The report data Playwright's HTML report keeps inside its index.html.
+_EMBEDDED_ZIP_RE = re.compile(rb"(data:application/zip;base64,)([A-Za-z0-9+/=]+)")
+
+
+def secret_forms(secrets) -> list[bytes]:
+    """Each secret as it can appear inside a trace, longest first."""
+    forms: set[bytes] = set()
+    for secret in secrets:
+        if not isinstance(secret, str) or len(secret) < _MIN_SECRET_CHARS:
+            continue
+        for form in (
+            secret,
+            json.dumps(secret)[1:-1],
+            quote(secret, safe=""),
+            quote_plus(secret, safe=""),
+            # JavaScript's encodeURIComponent leaves !'()*~ as they are (a page's own request).
+            quote(secret, safe=_JS_URI_SAFE),
+            quote_plus(secret, safe=_JS_URI_SAFE),
+        ):
+            forms.add(form.encode("utf-8"))
+    return sorted(forms, key=len, reverse=True)
+
+
+def _files(folder: Path, suffixes: tuple[str, ...]) -> list[str]:
+    root = os.path.abspath(folder)
+    if os.name == "nt" and not root.startswith(_WINDOWS_LONG_PATH):
+        root = _WINDOWS_LONG_PATH + root
+    return [
+        os.path.join(parent, name)
+        for parent, _dirs, files in os.walk(root)
+        for name in files
+        if name.endswith(suffixes)
+    ]
+
+
+def _scrubbed_zip_bytes(data: bytes, forms: list[bytes]) -> bytes | None:
+    """The zip ``data`` with the secrets masked, or None if none were in it."""
+    with zipfile.ZipFile(io.BytesIO(data)) as source:
+        members = [(info, source.read(info)) for info in source.infolist()]
+    changed = False
+    cleaned = []
+    for info, content in members:
+        new = content
+        for form in forms:
+            if form in new:
+                new = new.replace(form, MASK)
+        changed = changed or new is not content
+        cleaned.append((info, new))
+    if not changed:
+        return None
+    out = io.BytesIO()
+    with zipfile.ZipFile(out, "w", zipfile.ZIP_DEFLATED) as target:
+        for info, content in cleaned:
+            target.writestr(info, content)
+    return out.getvalue()
+
+
+def _write(path: str, data: bytes) -> None:
+    temp = path + ".scrub"
+    with open(temp, "wb") as handle:
+        handle.write(data)
+    os.replace(temp, path)
+
+
+def _scrub_zip(path: str, forms: list[bytes]) -> bool:
+    """Rewrite one zip with the secrets masked; True if anything changed."""
+    with open(path, "rb") as handle:
+        new = _scrubbed_zip_bytes(handle.read(), forms)
+    if new is None:
+        return False
+    _write(path, new)
+    return True
+
+
+def _scrub_report_page(path: str, forms: list[bytes]) -> bool:
+    """Mask the secrets in the zip an HTML report embeds as base64."""
+    with open(path, "rb") as handle:
+        page = handle.read()
+    changed = False
+
+    def _swap(match: re.Match) -> bytes:
+        nonlocal changed
+        try:
+            new = _scrubbed_zip_bytes(base64.b64decode(match.group(2)), forms)
+        except (ValueError, zipfile.BadZipFile):
+            return match.group(0)
+        if new is None:
+            return match.group(0)
+        changed = True
+        return match.group(1) + base64.b64encode(new)
+
+    page = _EMBEDDED_ZIP_RE.sub(_swap, page)
+    if changed:
+        _write(path, page)
+    return changed
+
+
+def scrub_secrets_in_traces(folder: Path | str | None, secrets) -> int:
+    """Mask ``secrets`` in every trace zip and HTML report page under
+    ``folder``. Returns how many files were rewritten. Never raises."""
+    forms = secret_forms(secrets)
+    if not forms or not folder or not os.path.isdir(folder):
+        return 0
+    rewritten = 0
+    for path in _files(Path(folder), (".zip", ".html")):
+        try:
+            if path.endswith(".html"):
+                done = _scrub_report_page(path, forms)
+            else:
+                done = zipfile.is_zipfile(path) and _scrub_zip(path, forms)
+            rewritten += bool(done)
+        except Exception:  # noqa: BLE001 -- best-effort, never fail a finished run
+            logger.warning("Could not blank secrets in %s", path, exc_info=True)
+    return rewritten
+
+
+# Plain-text files the CI job also masks: the results (an error can quote a typed value) and the
+# failure notes. Not done after a local run, where the backend reads them as they are.
+_TEXT_SUFFIXES = (".json", ".md", ".txt")
+
+
+def _scrub_text(path: str, forms: list[bytes]) -> bool:
+    with open(path, "rb") as handle:
+        data = handle.read()
+    new = data
+    for form in forms:
+        new = new.replace(form, MASK)
+    if new == data:
+        return False
+    _write(path, new)
+    return True
+
+
+def secrets_from_env(environ) -> list[str]:
+    """The secrets a CI job holds: the app's password and every secret answer."""
+    values: list = [environ.get("APP_PASSWORD")]
+    try:
+        answers = json.loads(environ.get("HITL_SECRETS_JSON") or "{}")
+    except ValueError:
+        answers = {}
+    if isinstance(answers, dict):
+        values += list(answers.values())
+    return [value for value in values if isinstance(value, str)]
+
+
+def scrub_folders_for_upload(folders, secrets) -> int:
+    """What the CI job runs: the traces and report pages, plus the plain-text results and notes."""
+    forms = secret_forms(secrets)
+    rewritten = 0
+    for folder in folders:
+        rewritten += scrub_secrets_in_traces(folder, secrets)
+        if not forms or not os.path.isdir(folder):
+            continue
+        for path in _files(Path(folder), _TEXT_SUFFIXES):
+            try:
+                rewritten += _scrub_text(path, forms)
+            except Exception:  # noqa: BLE001
+                logger.warning("Could not blank secrets in %s", path, exc_info=True)
+    return rewritten
+
+
+if __name__ == "__main__":
+    import sys
+
+    logging.basicConfig(level=logging.WARNING)
+    count = scrub_folders_for_upload(sys.argv[1:] or ["."], secrets_from_env(os.environ))
+    # Never the values: only how many files changed.
+    print(f"Masked the password and secret answers in {count} file(s).")
