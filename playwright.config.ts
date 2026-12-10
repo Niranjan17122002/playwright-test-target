@@ -6,6 +6,12 @@ import * as path from 'path';
 process.env.TEST_DATA_DIR = process.env.TEST_DATA_DIR || path.join(__dirname, 'test-data');
 try { Object.assign(process.env, JSON.parse(process.env.HITL_SECRETS_JSON || '{}')); } catch { /* none */ }
 
+// On a PUBLIC repo anyone signed in to GitHub can download the run's files, and a recording
+// (trace, video, Playwright's HTML report, whose steps show what was typed) holds the app's
+// password. The workflow says whether the repo is private; anything else counts as public, and
+// then only the results, screenshots and failure notes are kept (security audit 2026-12-10).
+const keepRecordings = process.env.REPO_PRIVATE === 'true';
+
 // The browser's own sign-in box (HTTP Basic Auth), when the site has one:
 // answered with the saved login, for the tested site only.
 function siteLogin() {
@@ -26,7 +32,7 @@ export default defineConfig({
   // auth.setup.ts); a test that logs in by itself starts signed out.
   globalSetup: './auth.setup.ts',
   reporter: [
-    ['html', { outputFolder: 'playwright-report', open: 'never' }],
+    ...(keepRecordings ? [['html', { outputFolder: 'playwright-report', open: 'never' }] as const] : []),
     ['json', { outputFile: 'playwright-report/results.json' }],
   ],
   use: {
@@ -47,7 +53,7 @@ export default defineConfig({
     // with no one watching live, so the screenshot/video/trace in the
     // report is the only way to actually see what a passed run did too.
     screenshot: 'on',
-    trace: 'on',
-    video: 'on',
+    trace: keepRecordings ? 'on' : 'off',
+    video: keepRecordings ? 'on' : 'off',
   },
 });
