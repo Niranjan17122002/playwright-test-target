@@ -20,16 +20,28 @@ permissions:
 
 jobs:
   playwright:
-    runs-on: ubuntu-latest
+    # Pinned: an older Playwright in the repo's own package.json can't install Chrome on newer
+    # Ubuntu versions, and every recent Playwright supports 24.04.
+    runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v4
+      # Actions pinned by commit, not by tag: a moved tag (tj-actions/changed-files, 2025) would run
+      # someone else's code in the job that gets the app's login.
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           persist-credentials: false
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
           node-version: 20
       - run: npm install --no-audit --no-fund
       - run: npx playwright install --with-deps chromium
+      # GitHub hides a secret only as a whole, and the answers arrive as ONE JSON secret: a single
+      # answer printed by a failing check would show in the log. Hide each one by itself.
+      - name: Hide each secret answer in the log
+        run: >-
+          node -e "const s = process.env.HITL_SECRETS_JSON; if (s) { for (const v of Object.values(JSON.parse(s)))
+          for (const line of String(v).split(/\r?\n/)) if (line.trim()) console.log('::add-mask::' + line); }"
+        env:
+          HITL_SECRETS_JSON: ${{ secrets.HITL_SECRETS_JSON }}
       - name: Install Xvfb
         run: sudo apt-get update && sudo apt-get install -y xvfb
       - name: Run Playwright tests (headed, via virtual display)
@@ -43,10 +55,24 @@ jobs:
           APP_USERNAME: ${{ secrets.APP_USERNAME }}
           APP_PASSWORD: ${{ secrets.APP_PASSWORD }}
           HITL_SECRETS_JSON: ${{ secrets.HITL_SECRETS_JSON }}
-      - uses: actions/upload-artifact@v4
+          # A public repo's run files can be downloaded by anyone: the config then records no
+          # trace, video or HTML report (they hold what the tests typed).
+          REPO_PRIVATE: ${{ github.event.repository.private }}
+      # Masks the password and every secret answer (as ***) in the traces, the report and the
+      # results before GitHub keeps them (the recordings record what the tests typed).
+      - name: Mask the password and secret answers in the run's files
+        if: always()
+        run: python3 scrub_recordings.py playwright-report test-results login-check
+        env:
+          APP_PASSWORD: ${{ secrets.APP_PASSWORD }}
+          HITL_SECRETS_JSON: ${{ secrets.HITL_SECRETS_JSON }}
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         if: always()
         with:
           name: playwright-report-${{ inputs.execution_id }}
+          # The recordings hold what the tests typed (the app's password too): the backend
+          # downloads them as soon as the run ends, so GitHub keeps them one day, not 90.
+          retention-days: 1
           path: |
             playwright-report
             test-results
