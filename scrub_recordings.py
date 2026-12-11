@@ -34,6 +34,15 @@ logger = logging.getLogger(__name__)
 
 MASK = b"***"
 _JS_URI_SAFE = "!'()*~"
+# A recording is a few MB to a few hundred. A bigger file, or a zip whose member says it unpacks to
+# more (a zip bomb), would take the memory of whatever reads it -- and could not be masked safely --
+# so it is deleted instead (security audit 2026-12-10). Kept here, not imported: this file runs alone.
+MAX_FILE_BYTES = 512 * 1024 * 1024
+MAX_MEMBER_BYTES = 512 * 1024 * 1024
+
+
+class _TooBig(Exception):
+    pass
 # Shorter values would match ordinary text all over a trace.
 _MIN_SECRET_CHARS = 4
 # The report data Playwright's HTML report keeps inside its index.html.
@@ -63,17 +72,28 @@ def _files(folder: Path, suffixes: tuple[str, ...]) -> list[str]:
     root = os.path.abspath(folder)
     if os.name == "nt" and not root.startswith(_WINDOWS_LONG_PATH):
         root = _WINDOWS_LONG_PATH + root
+    # Ordinary files only: a named pipe would make the read wait for ever (isfile is False for it).
     return [
         os.path.join(parent, name)
         for parent, _dirs, files in os.walk(root)
         for name in files
-        if name.endswith(suffixes)
+        if name.endswith(suffixes) and os.path.isfile(os.path.join(parent, name))
     ]
+
+
+def _read_or_remove(path: str) -> bytes:
+    """The file's bytes; a file over MAX_FILE_BYTES is deleted and _TooBig raised."""
+    if os.path.getsize(path) > MAX_FILE_BYTES:
+        raise _TooBig(path)
+    with open(path, "rb") as handle:
+        return handle.read()
 
 
 def _scrubbed_zip_bytes(data: bytes, forms: list[bytes]) -> bytes | None:
     """The zip ``data`` with the secrets masked, or None if none were in it."""
     with zipfile.ZipFile(io.BytesIO(data)) as source:
+        if any(info.file_size > MAX_MEMBER_BYTES for info in source.infolist()):
+            raise _TooBig("zip member")
         members = [(info, source.read(info)) for info in source.infolist()]
     changed = False
     cleaned = []
@@ -93,6 +113,17 @@ def _scrubbed_zip_bytes(data: bytes, forms: list[bytes]) -> bytes | None:
     return out.getvalue()
 
 
+def _remove(path: str) -> int:
+    """Delete a file too big to read or mask safely; 1 when it went."""
+    try:
+        os.remove(path)
+        logger.warning("Removed %s: too big to mask safely", path)
+        return 1
+    except OSError:
+        logger.warning("Could not remove %s, too big to mask", path)
+        return 0
+
+
 def _write(path: str, data: bytes) -> None:
     temp = path + ".scrub"
     with open(temp, "wb") as handle:
@@ -102,8 +133,7 @@ def _write(path: str, data: bytes) -> None:
 
 def _scrub_zip(path: str, forms: list[bytes]) -> bool:
     """Rewrite one zip with the secrets masked; True if anything changed."""
-    with open(path, "rb") as handle:
-        new = _scrubbed_zip_bytes(handle.read(), forms)
+    new = _scrubbed_zip_bytes(_read_or_remove(path), forms)
     if new is None:
         return False
     _write(path, new)
@@ -112,8 +142,7 @@ def _scrub_zip(path: str, forms: list[bytes]) -> bool:
 
 def _scrub_report_page(path: str, forms: list[bytes]) -> bool:
     """Mask the secrets in the zip an HTML report embeds as base64."""
-    with open(path, "rb") as handle:
-        page = handle.read()
+    page = _read_or_remove(path)
     changed = False
 
     def _swap(match: re.Match) -> bytes:
@@ -147,6 +176,8 @@ def scrub_secrets_in_traces(folder: Path | str | None, secrets) -> int:
             else:
                 done = zipfile.is_zipfile(path) and _scrub_zip(path, forms)
             rewritten += bool(done)
+        except _TooBig:
+            rewritten += _remove(path)
         except Exception:  # noqa: BLE001 -- best-effort, never fail a finished run
             logger.warning("Could not blank secrets in %s", path, exc_info=True)
     return rewritten
@@ -158,8 +189,7 @@ _TEXT_SUFFIXES = (".json", ".md", ".txt")
 
 
 def _scrub_text(path: str, forms: list[bytes]) -> bool:
-    with open(path, "rb") as handle:
-        data = handle.read()
+    data = _read_or_remove(path)
     new = data
     for form in forms:
         new = new.replace(form, MASK)
@@ -192,6 +222,8 @@ def scrub_folders_for_upload(folders, secrets) -> int:
         for path in _files(Path(folder), _TEXT_SUFFIXES):
             try:
                 rewritten += _scrub_text(path, forms)
+            except _TooBig:
+                rewritten += _remove(path)
             except Exception:  # noqa: BLE001
                 logger.warning("Could not blank secrets in %s", path, exc_info=True)
     return rewritten
