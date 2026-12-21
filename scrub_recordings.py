@@ -73,12 +73,16 @@ def _files(folder: Path, suffixes: tuple[str, ...]) -> list[str]:
     if os.name == "nt" and not root.startswith(_WINDOWS_LONG_PATH):
         root = _WINDOWS_LONG_PATH + root
     # Ordinary files only: a named pipe would make the read wait for ever (isfile is False for it).
-    return [
-        os.path.join(parent, name)
-        for parent, _dirs, files in os.walk(root)
-        for name in files
-        if name.endswith(suffixes) and os.path.isfile(os.path.join(parent, name))
-    ]
+    # A run's installed packages (node_modules) are never ours to rewrite, and there are thousands.
+    found = []
+    for parent, dirs, files in os.walk(root):
+        dirs[:] = [name for name in dirs if name != "node_modules"]
+        found += [
+            os.path.join(parent, name)
+            for name in files
+            if name.endswith(suffixes) and os.path.isfile(os.path.join(parent, name))
+        ]
+    return found
 
 
 def _read_or_remove(path: str) -> bytes:
@@ -183,9 +187,12 @@ def scrub_secrets_in_traces(folder: Path | str | None, secrets) -> int:
     return rewritten
 
 
-# Plain-text files the CI job also masks: the results (an error can quote a typed value) and the
-# failure notes. Not done after a local run, where the backend reads them as they are.
-_TEXT_SUFFIXES = (".json", ".md", ".txt")
+# Plain-text files: the results (an error can quote a typed value; Playwright's JSON report copies the
+# whole run config, httpCredentials.password included -- BUG-015), the JUnit report and the failure
+# notes. The CI job masks them before the upload; a local run once the backend has read them
+# (scrub_run_folder, after the last repair round: nothing reads them again, the report rebuild
+# works from the database).
+_TEXT_SUFFIXES = (".json", ".md", ".txt", ".xml")
 
 
 def _scrub_text(path: str, forms: list[bytes]) -> bool:
@@ -227,6 +234,18 @@ def scrub_folders_for_upload(folders, secrets) -> int:
             except Exception:  # noqa: BLE001
                 logger.warning("Could not blank secrets in %s", path, exc_info=True)
     return rewritten
+
+
+def scrub_run_folder(folder: Path | str | None, secrets) -> int:
+    """A finished run's whole folder, after the backend has read it: traces, report pages and the
+    plain-text results and notes (results.json and junit.xml are served as run files). Never raises."""
+    if not folder:
+        return 0
+    try:
+        return scrub_folders_for_upload([str(folder)], secrets)
+    except Exception:  # noqa: BLE001 -- best-effort, never fail a finished run
+        logger.warning("Could not blank secrets in %s", folder, exc_info=True)
+        return 0
 
 
 if __name__ == "__main__":
