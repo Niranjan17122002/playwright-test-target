@@ -14,6 +14,9 @@ const USER_FIELD = [
 ].join(', ');
 const PASSWORD_FIELD = 'input[type="password"]';
 const SUBMIT = 'button[type="submit"], input[type="submit"], button:has-text("Sign in"), button:has-text("Log in"), button:has-text("Login")';
+// A sign-in through another company (Google, GitHub, a passkey...) is never the saved login's button:
+// seen live, "Sign in with Google" came before the real Login button and was pressed instead.
+const OTHER_SIGN_IN = /\bwith\b|google|github|microsoft|apple|facebook|linkedin|\bsso\b|passkey/i;
 const LOGIN_LINK = 'a:has-text("Log in"), a:has-text("Login"), a:has-text("Sign in"), a[href*="login" i], button:has-text("Log in"), button:has-text("Sign in")';
 const MESSAGES = '[role="alert"], .alert, .error, .errors, .invalid-feedback, .text-danger, [class*="error" i], [class*="alert" i]';
 
@@ -55,6 +58,20 @@ export default async function globalSetup(config: FullConfig) {
       }
       throw error;
     }
+    // The button that sends THIS field's form: its own form's submit first, then any submit on the
+    // page, then a button named like signing in -- never a sign-in through another company.
+    const submitFor = async (field: ReturnType<typeof page.locator>) => {
+      const form = field.locator('xpath=ancestor::form[1]');
+      for (const candidate of [
+        form.locator('button[type="submit"], input[type="submit"]'),
+        form.locator('button:not([type])'),
+        page.locator(SUBMIT),
+      ]) {
+        const found = candidate.filter({ visible: true }).filter({ hasNotText: OTHER_SIGN_IN }).first();
+        if (await found.count().catch(() => 0)) return found;
+      }
+      return undefined;
+    };
     const pass = page.locator(PASSWORD_FIELD).filter({ visible: true }).first();
     const userField = page.locator(USER_FIELD).filter({ visible: true }).first();
     const shown = (el: typeof pass, ms: number) => el.waitFor({ state: 'visible', timeout: ms }).then(() => true, () => false);
@@ -66,7 +83,7 @@ export default async function globalSetup(config: FullConfig) {
       await userField.fill(user);
       // A two-step sign-in (email first, then the password).
       if (!(await shown(pass, 1000))) {
-        await page.locator(SUBMIT).filter({ visible: true }).first().click({ timeout: 10000 }).catch(() => undefined);
+        await (await submitFor(userField))?.click({ timeout: 10000 }).catch(() => undefined);
       }
     }
     if (!(await shown(pass, 10000))) { write({ ok: false, reason: 'no_form' }); return; }
@@ -80,8 +97,8 @@ export default async function globalSetup(config: FullConfig) {
     const sameBoxShown = () => page.evaluate((key) => Array.from(document.querySelectorAll('input[type="password"]')).some((el) =>
       (el as HTMLElement).getClientRects().length > 0 && getComputedStyle(el).visibility !== 'hidden' &&
       [el.id, el.getAttribute('name') || '', el.getAttribute('autocomplete') || ''].join('|') === key), typed).catch(() => true);
-    const submit = page.locator(SUBMIT).filter({ visible: true }).first();
-    if (await submit.count()) await submit.click({ timeout: 10000 }); else await pass.press('Enter');
+    const submit = await submitFor(pass);
+    if (submit) await submit.click({ timeout: 10000 }); else await pass.press('Enter');
     // Signed in once that password field is gone (a redirect back to the
     // same sign-in page leaves it there).
     let signedIn = false;
