@@ -18,7 +18,8 @@ function siteLogin() {
   const username = process.env.APP_USERNAME;
   const password = process.env.APP_PASSWORD;
   const base = process.env.PLAYWRIGHT_BASE_URL;
-  if (!username || !password || !base) return undefined;
+  // '0': the latest scan saw no sign-in box, so the password stays out of the run's files.
+  if (!username || !password || !base || process.env.APP_SITE_LOGIN === '0') return undefined;
   try { return { username, password, origin: new URL(base).origin }; } catch { return undefined; }
 }
 
