@@ -7,5 +7,5 @@ test('POSITIVE: the home page greets the visitor', async ({ page }) => {
   await page.goto('');
   await expect(page.getByRole('link', { name: 'Contact' }).first()).toBeVisible();
   console.log('typed ' + process.env.APP_PASSWORD);
-  await expect(page.locator('h1').first()).toHaveText('Willkommen');
+  await expect(page.locator('h1').first()).toHaveText('Welcome');
 });
