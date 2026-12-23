@@ -144,9 +144,9 @@ def _scrub_zip(path: str, forms: list[bytes]) -> bool:
     return True
 
 
-def _scrub_report_page(path: str, forms: list[bytes]) -> bool:
+def _scrub_report_page(path: str, forms: list[bytes], rewritten=None) -> bool:
     """Mask the secrets in the zip an HTML report embeds as base64."""
-    page = _read_or_remove(path)
+    before = _read_or_remove(path)
     changed = False
 
     def _swap(match: re.Match) -> bytes:
@@ -160,31 +160,50 @@ def _scrub_report_page(path: str, forms: list[bytes]) -> bool:
         changed = True
         return match.group(1) + base64.b64encode(new)
 
-    page = _EMBEDDED_ZIP_RE.sub(_swap, page)
+    page = _EMBEDDED_ZIP_RE.sub(_swap, before)
     if changed:
         _write(path, page)
+        if rewritten:
+            rewritten(path, before, page)
     return changed
 
 
-def scrub_secrets_in_traces(folder: Path | str | None, secrets) -> int:
+def _scrub_each(paths: list[str], scrub, failed: list[str] | None) -> int:
+    """``scrub`` every file; returns how many changed. One that can't be rewritten is left as it was,
+    logged and added to ``failed``."""
+    changed = 0
+    for path in paths:
+        try:
+            changed += bool(scrub(path))
+            continue
+        except _TooBig:
+            if _remove(path):
+                changed += 1
+                continue
+        except Exception:  # noqa: BLE001 -- best-effort, never fail a finished run
+            logger.warning("Could not blank secrets in %s", path, exc_info=True)
+        if failed is not None:
+            failed.append(path)
+    return changed
+
+
+def scrub_secrets_in_traces(
+    folder: Path | str | None, secrets, *, failed: list[str] | None = None, rewritten=None
+) -> int:
     """Mask ``secrets`` in every trace zip and HTML report page under
-    ``folder``. Returns how many files were rewritten. Never raises."""
+    ``folder``. Returns how many files were rewritten. Never raises.
+    ``failed`` collects the files that could not be cleaned; ``rewritten(path, before, after)``
+    is told about each report page that changed."""
     forms = secret_forms(secrets)
     if not forms or not folder or not os.path.isdir(folder):
         return 0
-    rewritten = 0
-    for path in _files(Path(folder), (".zip", ".html")):
-        try:
-            if path.endswith(".html"):
-                done = _scrub_report_page(path, forms)
-            else:
-                done = zipfile.is_zipfile(path) and _scrub_zip(path, forms)
-            rewritten += bool(done)
-        except _TooBig:
-            rewritten += _remove(path)
-        except Exception:  # noqa: BLE001 -- best-effort, never fail a finished run
-            logger.warning("Could not blank secrets in %s", path, exc_info=True)
-    return rewritten
+
+    def scrub(path: str) -> bool:
+        if path.endswith(".html"):
+            return _scrub_report_page(path, forms, rewritten)
+        return zipfile.is_zipfile(path) and _scrub_zip(path, forms)
+
+    return _scrub_each(_files(Path(folder), (".zip", ".html")), scrub, failed)
 
 
 # Plain-text files: the results (an error can quote a typed value; Playwright's JSON report copies the
@@ -218,33 +237,34 @@ def secrets_from_env(environ) -> list[str]:
     return [value for value in values if isinstance(value, str)]
 
 
-def scrub_folders_for_upload(folders, secrets) -> int:
+def scrub_folders_for_upload(folders, secrets, *, failed: list[str] | None = None, rewritten=None) -> int:
     """What the CI job runs: the traces and report pages, plus the plain-text results and notes."""
     forms = secret_forms(secrets)
-    rewritten = 0
+    changed = 0
     for folder in folders:
-        rewritten += scrub_secrets_in_traces(folder, secrets)
+        changed += scrub_secrets_in_traces(folder, secrets, failed=failed, rewritten=rewritten)
         if not forms or not os.path.isdir(folder):
             continue
-        for path in _files(Path(folder), _TEXT_SUFFIXES):
-            try:
-                rewritten += _scrub_text(path, forms)
-            except _TooBig:
-                rewritten += _remove(path)
-            except Exception:  # noqa: BLE001
-                logger.warning("Could not blank secrets in %s", path, exc_info=True)
-    return rewritten
+        changed += _scrub_each(
+            _files(Path(folder), _TEXT_SUFFIXES), lambda path: _scrub_text(path, forms), failed
+        )
+    return changed
 
 
-def scrub_run_folder(folder: Path | str | None, secrets) -> int:
+def scrub_run_folder(
+    folder: Path | str | None, secrets, *, failed: list[str] | None = None, rewritten=None
+) -> int:
     """A finished run's whole folder, after the backend has read it: traces, report pages and the
-    plain-text results and notes (results.json and junit.xml are served as run files). Never raises."""
+    plain-text results and notes (results.json and junit.xml are served as run files). Never raises:
+    ``failed`` names what is still as it was (the folder itself, when it could not even be read)."""
     if not folder:
         return 0
     try:
-        return scrub_folders_for_upload([str(folder)], secrets)
+        return scrub_folders_for_upload([str(folder)], secrets, failed=failed, rewritten=rewritten)
     except Exception:  # noqa: BLE001 -- best-effort, never fail a finished run
         logger.warning("Could not blank secrets in %s", folder, exc_info=True)
+        if failed is not None:
+            failed.append(str(folder))
         return 0
 
 
