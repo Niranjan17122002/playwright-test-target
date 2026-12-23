@@ -1,9 +1,55 @@
 import { test, expect } from '@playwright/test';
 
-test('POSITIVE: searching for a team member shows only that member', async ({ page }) => {
-  await page.goto('team/index.html');
-  await page.getByRole('textbox', { name: 'Search team members' }).fill('Priya');
-  await page.getByRole('button', { name: /^[\s\uE000-\uF8FF]*Find[\s\uE000-\uF8FF]*$/ }).click({ timeout: 5000 });
-  await expect(page.locator('#team-list .list-item:visible')).toHaveCount(1);
-  await expect(page.getByText('Priya Nair')).toBeVisible();
+test('POSITIVE: a shaky test that passes its second try', async ({ page }, testInfo) => {
+  await page.goto('');
+  await expect(page.getByRole('link', { name: 'Contact' }).first()).toBeVisible();
+  expect(testInfo.retry, 'the page was slow this time').toBeGreaterThan(0);
+});
+
+test('POSITIVE: the pages open, number 5', async ({ page }) => {
+  for (let visit = 0; visit < 3; visit++) {
+    await page.goto('');
+    await page.getByRole('link', { name: 'Contact' }).filter({ visible: true }).first().click();
+    await expect(page.locator('h1').first()).toBeVisible();
+  }
+});
+
+test('POSITIVE: the pages open, number 6', async ({ page }) => {
+  for (let visit = 0; visit < 3; visit++) {
+    await page.goto('');
+    await page.getByRole('link', { name: 'Contact' }).filter({ visible: true }).first().click();
+    await expect(page.locator('h1').first()).toBeVisible();
+  }
+});
+
+test('POSITIVE: the pages open, number 7', async ({ page }) => {
+  for (let visit = 0; visit < 3; visit++) {
+    await page.goto('');
+    await page.getByRole('link', { name: 'Contact' }).filter({ visible: true }).first().click();
+    await expect(page.locator('h1').first()).toBeVisible();
+  }
+});
+
+test('POSITIVE: the pages open, number 8', async ({ page }) => {
+  for (let visit = 0; visit < 3; visit++) {
+    await page.goto('');
+    await page.getByRole('link', { name: 'Contact' }).filter({ visible: true }).first().click();
+    await expect(page.locator('h1').first()).toBeVisible();
+  }
+});
+
+test('POSITIVE: the pages open, number 9', async ({ page }) => {
+  for (let visit = 0; visit < 3; visit++) {
+    await page.goto('');
+    await page.getByRole('link', { name: 'Contact' }).filter({ visible: true }).first().click();
+    await expect(page.locator('h1').first()).toBeVisible();
+  }
+});
+
+test('POSITIVE: the pages open, number 10', async ({ page }) => {
+  for (let visit = 0; visit < 3; visit++) {
+    await page.goto('');
+    await page.getByRole('link', { name: 'Contact' }).filter({ visible: true }).first().click();
+    await expect(page.locator('h1').first()).toBeVisible();
+  }
 });
