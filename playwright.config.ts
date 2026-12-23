@@ -25,7 +25,7 @@ function siteLogin() {
 
 export default defineConfig({
   testDir: './tests/generated',
-  retries: 1,
+  retries: 0,
   // A failed test's retry runs at the end, alone (Playwright 1.66): the tests around it can't
   // change what the retry sees, so a pass on retry is a fairer "flaky".
   retryStrategy: 'isolated',
