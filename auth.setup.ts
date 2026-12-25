@@ -1,9 +1,10 @@
 // Written by the test app, not by the AI: logs in ONCE before the tests
 // and saves the session, so every test starts signed in. Never fails the
 // run -- without a session, tests start signed out, as before.
-import { chromium, type FullConfig } from '@playwright/test';
+import { chromium, type Browser, type FullConfig, type Request } from '@playwright/test';
 import * as fs from 'fs';
 import * as path from 'path';
+import * as zlib from 'zlib';
 
 const STATE = path.join(__dirname, '.auth', 'state.json');
 const RESULT = path.join(__dirname, 'login-check', 'result.json');
@@ -17,12 +18,55 @@ const SUBMIT = 'button[type="submit"], input[type="submit"], button:has-text("Si
 // A sign-in through another company (Google, GitHub, a passkey...) is never the saved login's button:
 // seen live, "Sign in with Google" came before the real Login button and was pressed instead.
 const OTHER_SIGN_IN = /\bwith\b|google|github|microsoft|apple|facebook|linkedin|\bsso\b|passkey/i;
-const LOGIN_LINK = 'a:has-text("Log in"), a:has-text("Login"), a:has-text("Sign in"), a[href*="login" i], button:has-text("Log in"), button:has-text("Sign in")';
+const LOGIN_LINK = ["a:has-text(\"Log in\")", "a:has-text(\"Login\")", "a:has-text(\"Sign in\")", "a[href*=\"login\" i]", "button:has-text(\"Log in\")", "button:has-text(\"Login\")", "button:has-text(\"Sign in\")"].join(', ');
+// The part of an address that says where to come back to after signing in.
+const RETURN_NAME = /redirect|return|callback|continue|next|^back|goto|^dest|^target|^service$|reply|realm|relay|from_?ur[il]/i;
 const MESSAGES = '[role="alert"], .alert, .error, .errors, .invalid-feedback, .text-danger, [class*="error" i], [class*="alert" i]';
 
 function write(result: Record<string, unknown>) {
   fs.mkdirSync(path.dirname(RESULT), { recursive: true });
   fs.writeFileSync(RESULT, JSON.stringify(result));
+}
+
+// The website an address belongs to: company.com for login.company.com, but shop1.github.io as it is. The
+// browser knows the endings that many owners share: it keeps a cookie for one of them without the leading
+// dot. Asked in a window of its own; nothing is sent anywhere.
+async function websiteOf(browser: Browser, address: string): Promise<string> {
+  let host = '';
+  try {
+    const url = new URL(address);
+    if (/^https?:$/.test(url.protocol)) host = url.hostname;
+  } catch { /* not an address */ }
+  if (!host) return '';
+  if (['localhost', '127.0.0.1', '[::1]'].includes(host)) return 'localhost';
+  const labels = host.split('.');
+  const window = await browser.newContext();
+  try {
+    await window.addCookies(labels.map((_, at) => ({ name: 'x', value: 'x', domain: '.' + labels.slice(at).join('.'), path: '/' })));
+    const shared = (await window.cookies()).filter((c) => !c.domain.startsWith('.')).map((c) => c.domain.split('.').length);
+    return labels.slice(-Math.max(0, ...shared) - 1).join('.');
+  } catch {
+    return host; // an IP address is a website of its own
+  } finally {
+    await window.close();
+  }
+}
+
+// The sign-in request an app gives its SAML service: it names the app's own address.
+function samlText(value: string): string {
+  const data = Buffer.from(value.replace(/ /g, '+'), 'base64');
+  try { return zlib.inflateRawSync(data, { maxOutputLength: 100000 }).toString(); } catch { return data.toString(); }
+}
+
+// The addresses this one promises to come back to; one can be packed inside another.
+function returnAddresses(address: string, depth = 0): string[] {
+  const found: string[] = [];
+  const query = address.slice(0, 20000).replace(/^[^?#]*/, '').replace(/[?#]/g, '&');
+  new URLSearchParams(query).forEach((value, name) => {
+    if (name.toLowerCase() === 'samlrequest') found.push(...(samlText(value).match(/https?:\/\/[^\s"'<>]+/g) || []));
+    else if (RETURN_NAME.test(name)) found.push(value, ...(depth < 2 ? returnAddresses(value, depth + 1) : []));
+  });
+  return found;
 }
 
 export default async function globalSetup(config: FullConfig) {
@@ -75,19 +119,77 @@ export default async function globalSetup(config: FullConfig) {
     const pass = page.locator(PASSWORD_FIELD).filter({ visible: true }).first();
     const userField = page.locator(USER_FIELD).filter({ visible: true }).first();
     const shown = (el: typeof pass, ms: number) => el.waitFor({ state: 'visible', timeout: ms }).then(() => true, () => false);
+    // A login link can lead anywhere ("Partner login"), and the login belongs to one website. After a link was
+    // pressed it is typed on the app's own website, and on another one only when the first address that the press
+    // opened is the app's own or names the app as the place to come back to: the same rule as the scan's
+    // (login_place.py).
+    let pressed = false;
+    let first = ''; // that address, with what a form sent to it
+    const own: string[] = [];
+    const note = (request: Request) => {
+      try {
+        if (first || !request.isNavigationRequest() || request.frame() !== page.mainFrame()) return;
+        first = request.url() + (request.url().includes('?') ? '&' : '?') + (request.postData() || '');
+      } catch { /* the first request of a new tab has no frame yet */ }
+    };
+    const isOwn = async (address: string) => own.includes((await websiteOf(browser, address)) || 'none');
+    const comesBack = async (address: string) => {
+      for (const back of returnAddresses(address)) if (await isOwn(back)) return true;
+      return false;
+    };
+    const notTyped = (address: string) => write({ ok: false, reason: 'other_site', message: new URL(address).host });
+    // The very box whose page was looked at is typed into: a page that changes in between loses it, and the
+    // next one is looked at again. False: the form is on another website, nothing was typed.
+    const type = async (field: typeof pass, text: string) => {
+      if (!pressed) { await field.fill(text); return true; }
+      for (let left = 2; ; left -= 1) {
+        const box = await field.elementHandle({ timeout: 10000 });
+        const address = (await box?.ownerFrame())?.url();
+        if (address && !(await isOwn(address)) && !(await isOwn(first)) && !(await comesBack(first))) {
+          notTyped(address);
+          return false;
+        }
+        try {
+          await box!.fill(text, { timeout: 10000 });
+          return true;
+        } catch (error) {
+          if (!left || /Timeout/.test(String(error))) throw error;
+        }
+      }
+    };
     if (!(await shown(pass, 8000)) && !(await shown(userField, 1000))) {
-      const link = page.locator(LOGIN_LINK).filter({ visible: true }).first();
-      if (await link.count()) await link.click({ timeout: 10000 }).catch(() => undefined);
+      for (const address of [base, page.url()]) own.push(await websiteOf(browser, address));
+      const links = page.locator(LOGIN_LINK).filter({ visible: true });
+      let link, throughAnother, elsewhere = '';
+      for (const [at, box] of (await links.elementHandles()).slice(0, 30).entries()) {
+        const seen = await box.evaluate((el) => [(el as HTMLElement).innerText || '', String((el as HTMLAnchorElement).href || '')]).catch(() => null);
+        if (!seen) continue; // the page drew itself again: this one is gone
+        const [text, address] = seen;
+        if ((await websiteOf(browser, address)) && !(await isOwn(address)) && !(await comesBack(address))) elsewhere ||= address;
+        else if (!OTHER_SIGN_IN.test(text)) { link = links.nth(at); break; }
+        else throughAnother ||= links.nth(at);
+      }
+      link ||= throughAnother;
+      if (link) {
+        pressed = true;
+        page.on('request', note);
+        await link.click({ timeout: 10000 }).catch(() => undefined);
+      } else if (elsewhere) {
+        notTyped(elsewhere);
+        return;
+      }
     }
     if (await shown(userField, 5000)) {
-      await userField.fill(user);
+      if (!(await type(userField, user))) return;
       // A two-step sign-in (email first, then the password).
       if (!(await shown(pass, 1000))) {
         await (await submitFor(userField))?.click({ timeout: 10000 }).catch(() => undefined);
+        pressed = false; // from here the app's own sign-in form leads on
       }
     }
     if (!(await shown(pass, 10000))) { write({ ok: false, reason: 'no_form' }); return; }
-    await pass.fill(password);
+    if (!(await type(pass, password))) return;
+    page.off('request', note); // what the form sends holds the password
     // The box the password went into, known by its id, name and autocomplete: the page after a
     // sign-in can have a password box of its own (seen live on this app's own Application Setup
     // page), which "any visible password box" took for the sign-in form; a refused sign-in that
